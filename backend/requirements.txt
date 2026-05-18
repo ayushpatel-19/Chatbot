@@ -195,3 +195,4 @@ pytest-asyncio
 prometheus-fastapi-instrumentator
 groq>=0.13.0
 toon-format>=0.3.0
+reportlab>=4.0.0

@@ -42,8 +42,9 @@ up:
 	docker compose up -d
 	@echo ""
 	@echo "✅  Stack is running."
-	@echo "    Frontend → http://localhost  (or http://<YOUR_SERVER_IP>)"
-	@echo "    Ollama   → http://localhost:11434"
+	@echo "    Frontend → http://localhost:10080"
+	@echo "    Grafana  → http://localhost:3001"
+	@echo "    Prometheus → http://localhost:9090"
 	@echo ""
 
 down:
@@ -56,8 +57,8 @@ restart:
 	docker compose restart
 
 pull-model:
-	@echo "Pulling llama3.1:8b into the Ollama container..."
-	docker compose exec ollama ollama pull llama3.1:8b
+	@echo "Pulling the configured Ollama model into the Ollama container..."
+	docker compose exec ollama ollama pull $${OLLAMA_MODEL:-phi3}
 
 clean:
 	docker compose down -v --rmi local

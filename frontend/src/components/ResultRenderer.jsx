@@ -979,4 +979,99 @@ const fbBtn = (color) => ({
   transition: 'all 0.15s',
 })
 
+
+// ══════════════════════════════════════════════════════════════════════════
+//  ReportDownloadBar — domain-agnostic download button
+//  Renders under any result that has tabular records.
+//  Calls POST /api/query/report in two modes:
+//    • Pre-fetched records mode (fast): sends records + columns directly
+//    • Query mode: sends the original query and lets the backend re-run it
+// ══════════════════════════════════════════════════════════════════════════
+export function ReportDownloadBar({ result, query, title }) {
+  const [dlStatus, setDlStatus] = React.useState('idle')  // idle | loading | done | error
+  const [errorMsg, setErrorMsg] = React.useState('')
+
+  const records = result?.records || result?.data || null
+  const columns = result?.columns
+    || (records && records.length > 0 ? Object.keys(records[0]) : null)
+
+  const hasRecords = Array.isArray(records) && records.length > 0
+  if (!hasRecords && !query) return null
+
+  const download = async (fmt) => {
+    if (dlStatus === 'loading') return
+    setDlStatus('loading')
+    setErrorMsg('')
+    try {
+      const token = localStorage.getItem('token') || sessionStorage.getItem('token') || ''
+      const payload = {
+        fmt,
+        query: query || '',
+        title: title || undefined,
+        ...(hasRecords ? { records, columns } : {}),
+      }
+      const resp = await fetch('/api/query/report', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!resp.ok) {
+        const errText = await resp.text()
+        throw new Error(errText || `HTTP ${resp.status}`)
+      }
+      const blob = await resp.blob()
+      const cd = resp.headers.get('content-disposition') || ''
+      const match = cd.match(/filename="?([^";\n]+)"?/)
+      const filename = match ? match[1] : `report_${Date.now()}.${fmt === 'pdf' ? 'pdf' : 'xlsx'}`
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
+      setDlStatus('done')
+      setTimeout(() => setDlStatus('idle'), 3500)
+    } catch (e) {
+      setErrorMsg(e.message?.slice(0, 120) || 'Download failed')
+      setDlStatus('error')
+      setTimeout(() => setDlStatus('idle'), 5000)
+    }
+  }
+
+  const isLoading = dlStatus === 'loading'
+  const labelClass = dlStatus === 'done' ? 'report-download-label success'
+                   : dlStatus === 'error' ? 'report-download-label error'
+                   : 'report-download-label'
+
+  return (
+    <div className="report-download-bar">
+      <span className={labelClass}>
+        {dlStatus === 'done'   ? '✅ Downloaded!'
+         : dlStatus === 'error' ? `❌ ${errorMsg}`
+         : hasRecords           ? `📥 Export ${records.length.toLocaleString()} records as:`
+         : '📥 Generate report:'}
+      </span>
+      <button
+        className="report-download-btn pdf"
+        onClick={() => download('pdf')}
+        disabled={isLoading}
+        title="Download as PDF"
+      >
+        {isLoading ? '⏳' : '📄'} PDF
+      </button>
+      <button
+        className="report-download-btn excel"
+        onClick={() => download('excel')}
+        disabled={isLoading}
+        title="Download as Excel"
+      >
+        {isLoading ? '⏳' : '📊'} Excel
+      </button>
+    </div>
+  )
+}
+
 export default ResultRenderer

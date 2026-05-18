@@ -1,50 +1,51 @@
 @echo off
-echo Starting Universal AI Intelligence Engine...
+setlocal
 
-REM Check Ollama
-where ollama >nul 2>nul
+cd /d "%~dp0"
+
+echo Starting Universal AI Intelligence Engine with Docker...
+echo.
+
+where docker >nul 2>nul
 if %ERRORLEVEL% NEQ 0 (
-    echo Ollama not found. Please install from https://ollama.ai
+    echo Docker was not found. Install and start Docker Desktop first.
     pause
     exit /b 1
 )
 
-REM Start Ollama
-echo Starting Ollama...
-start /B ollama serve
-timeout /t 3 >nul
-
-REM Pull model if needed
-ollama list | find "llama3:8b-instruct" >nul
+docker info >nul 2>nul
 if %ERRORLEVEL% NEQ 0 (
-    echo Downloading Llama3 model...
-    ollama pull llama3:8b-instruct
+    echo Docker Desktop is installed but the Linux engine is not running.
+    echo Start Docker Desktop, wait until it says it is running, then retry.
+    pause
+    exit /b 1
 )
 
-REM Start Backend
-echo Starting Backend...
-cd backend
-call venv\Scripts\activate
-start /B python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-cd ..
-
-timeout /t 3 >nul
-
-REM Start Frontend
-echo Starting Frontend...
-cd frontend
-start /B npm run dev
-cd ..
+docker compose up -d
+if %ERRORLEVEL% NEQ 0 (
+    echo.
+    echo Startup failed. Run this to inspect logs:
+    echo   docker compose logs -f
+    pause
+    exit /b 1
+)
 
 echo.
-echo ========================================
-echo Universal AI Engine is running!
-echo ========================================
+echo Universal AI Engine is running locally.
 echo.
-echo Frontend: http://localhost:3000
-echo Backend: http://localhost:8000
+echo App:        http://localhost:18080
+echo HTTPS:      https://localhost:10443
+echo Grafana:    http://localhost:3001
+echo Prometheus: http://localhost:9090
 echo.
-echo Press Ctrl+C to stop
+echo Login:
+echo   username: ayush
+echo   password: ayush1234
+echo.
+echo Useful commands:
+echo   docker compose ps
+echo   docker compose logs -f backend
+echo   docker compose down
 echo.
 
 pause

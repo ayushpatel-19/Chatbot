@@ -217,6 +217,23 @@ echo "VITE_WS_URL=ws://localhost:8000" >> .env
 
 ## 🚀 Running the Application
 
+### Windows / Docker Quick Start
+```bat
+start.bat
+```
+
+Docker publishes the app at:
+- App: http://localhost:18080
+- HTTPS: https://localhost:10443
+- Grafana: http://localhost:3001
+- Prometheus: http://localhost:9090
+
+Login:
+- username: `ayush`
+- password: `ayush1234`
+
+The manual frontend dev server below uses http://localhost:3000, but the Docker/start.bat setup uses http://localhost:18080.
+
 ### Terminal 1: Start Ollama (if not running as service)
 ```bash
 ollama serve
@@ -245,7 +262,7 @@ npm run dev
 
 ### 1. Upload Data
 
-1. Open http://localhost:3000
+1. Open http://localhost:18080 when using Docker/start.bat, or http://localhost:3000 when using the manual dev server
 2. Go to "Data Ingestion" tab
 3. Drag & drop any data file
 4. Wait for "Ingestion Complete" ✅

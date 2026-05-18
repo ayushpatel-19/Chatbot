@@ -35,21 +35,18 @@ class Settings(BaseSettings):
  
     # ── Ollama ────────────────────────────────────────────────────────────────
     OLLAMA_HOST:  str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "qwen2.5:7b" 
+    OLLAMA_MODEL: str = "qwen2.5-coder:3b" 
     OLLAMA_NARRATION_MODEL: str = ""
  
     # ── Groq API (optional — overrides Ollama when set) ───────────────────────
-    # Get your free key at: console.groq.com — no credit card required
-    # Add to .env:  GROQ_API_KEY=gsk_xxxxxxxxxxxx
-    # Free tier: 14,400 requests/day, 500-1000 tokens/sec
     GROQ_API_KEY: str = ""
-    GROQ_MODEL:   str = "llama-3.3-70b-versatile"
+    GROQ_MODEL:   str = "llama-3.1-8b-instant"
     # ── LLM Tuning ────────────────────────────────────────────────────────────
     # These are read by llm_service.py so they can be overridden via .env
     # without touching code.
     LLM_CTX_WINDOW:    int = 16_384   # context window for schema + query
-    LLM_TIMEOUT:       int = 30       # 30s on GPU (was 120s on CPU)
-    LLM_CODE_TIMEOUT:  int = 60       # 60s on GPU (was 180s on CPU)
+    LLM_TIMEOUT:       int = 30       
+    LLM_CODE_TIMEOUT:  int = 60       
     LLM_MAX_CALLS_PER_REQUEST: int = 2
     LLM_MAX_EXPLANATION_CALLS_PER_REQUEST: int = 1
     # Override in .env:

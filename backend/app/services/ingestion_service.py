@@ -312,11 +312,15 @@ _DOCUMENT_EXTENSIONS = frozenset({"pdf", "docx", "doc", "pptx", "ppt", "txt", "l
 
 def _fast_schema_for_document(df: pd.DataFrame, source_name: str, ext: str) -> dict:
     """
-    Schema analysis for unstructured document sources (PDF, DOCX, PPTX, TXT…).
-    Skips column-name heuristics (which only see 'page', 'content', 'word_count')
-    and instead samples the actual text content to infer the domain.
+    Schema analysis for unstructured document sources (PDF, DOCX, PPTX, TXT, LOG).
+    Skips column-name heuristics and instead samples the actual text content to infer
+    the domain. Works with any text column name (content, message, line, etc.).
     """
-    sample_text = " ".join(df["content"].dropna().astype(str).head(30)).lower()
+    _TEXT_COL_CANDIDATES = ["content", "message", "line", "request"]
+    text_col = next((c for c in _TEXT_COL_CANDIDATES if c in df.columns), None)
+    if text_col is None:
+        text_col = next((c for c in df.columns if df[c].dtype == object), df.columns[0])
+    sample_text = " ".join(df[text_col].dropna().astype(str).head(30)).lower()
     domain_map = [
         (["student", "enrollment", "grade", "course", "marks", "roll", "semester",
           "exam", "university", "college", "gpa", "cgpa", "admit"],           "education"),
@@ -348,7 +352,7 @@ def _fast_schema_for_document(df: pd.DataFrame, source_name: str, ext: str) -> d
         "document_format":      ext,
         "columns":              list(df.columns),
         "column_semantics":     {
-            "content": {
+            text_col: {
                 "semantic_meaning":    "Document text content",
                 "data_category":       "text",
                 "dtype":               "object",
@@ -895,7 +899,11 @@ class IngestionService:
         elif ext == "tsv":
             return pd.read_csv(io.BytesIO(raw), sep="\t", low_memory=False)
 
-        elif ext in ("txt", "log", "md", "mdx"):
+        elif ext == "log":
+            text = raw.decode("utf-8", errors="replace")
+            return self._parse_log_text(text)
+
+        elif ext in ("txt", "md", "mdx"):
             text = raw.decode("utf-8", errors="replace")
             records = self._build_text_records(text, "chunk")
             return pd.DataFrame(records)
@@ -1196,6 +1204,119 @@ class IngestionService:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         return [section.strip() for section in re.split(r"\n\s*\n+", text) if section.strip()]
 
+    # ── Log file parser ───────────────────────────────────────────────────────
+
+    _LOG_PATTERNS = [
+        # 2026-05-13 14:32:01,123 ERROR [ComponentName] Message
+        (
+            "standard",
+            re.compile(
+                r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)"
+                r"\s+(?P<level>DEBUG|INFO|WARN(?:ING)?|ERROR|CRITICAL|FATAL|TRACE)"
+                r"(?:\s+\[(?P<component>[^\]]+)\])?"
+                r"\s+(?P<message>.+)$",
+                re.IGNORECASE,
+            ),
+        ),
+        # Apache/Nginx combined access log
+        (
+            "apache",
+            re.compile(
+                r"^(?P<host>\S+)\s+\S+\s+\S+\s+"
+                r"\[(?P<timestamp>[^\]]+)\]\s+"
+                r'"(?P<request>[^"]+)"\s+'
+                r"(?P<status>\d{3})\s+(?P<bytes>\S+)"
+                r'(?:\s+"(?P<referer>[^"]*)"\s+"(?P<user_agent>[^"]+)")?'
+            ),
+        ),
+        # Syslog: May 13 14:32:01 hostname process[pid]: message
+        (
+            "syslog",
+            re.compile(
+                r"^(?P<timestamp>[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
+                r"\s+(?P<host>\S+)"
+                r"\s+(?P<component>\S+?)(?:\[(?P<pid>\d+)\])?:"
+                r"\s+(?P<message>.+)$"
+            ),
+        ),
+        # Bracketed: [2026-05-13 14:32:01] [ERROR] [Component] Message
+        (
+            "bracketed",
+            re.compile(
+                r"^\[(?P<timestamp>[^\]]+)\]\s+"
+                r"\[(?P<level>[^\]]+)\]"
+                r"(?:\s+\[(?P<component>[^\]]+)\])?"
+                r"\s+(?P<message>.+)$"
+            ),
+        ),
+        (
+            "pipe_delimited",
+            re.compile(
+                r"^(?P<timestamp>\d{8}-\d{2}:\d{2}:\d{2}:\d+)"
+                r"\|(?P<component>[^|]+)"
+                r"\|(?P<thread_id>[^|]+)"
+                r"\|(?P<message>.+)$"
+            ),
+        ),
+    ]
+
+    def _parse_log_text(self, text: str) -> "pd.DataFrame":
+        """
+        Parse a .log file into a structured DataFrame.
+
+        Auto-detects the log format by sampling the first 200 lines and
+        picking the pattern with the highest match rate. If coverage >= 60%,
+        returns structured columns (timestamp, level, component, message, etc.).
+        Otherwise falls back to one-row-per-line, which is still far more
+        useful than the old blank-line paragraph chunking.
+        """
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return pd.DataFrame(columns=["line", "content"])
+
+        sample = lines[:200]
+        best_regex, best_count = None, 0
+        for _, pattern in self._LOG_PATTERNS:
+            hits = sum(1 for ln in sample if pattern.match(ln))
+            if hits > best_count:
+                best_regex, best_count = pattern, hits
+
+        coverage = best_count / len(sample) if sample else 0
+
+        if best_regex and coverage >= 0.60:
+            records: List[Dict[str, Any]] = []
+            for ln in lines:
+                m = best_regex.match(ln)
+                if m:
+                    record = m.groupdict()
+                    record["content"] = (
+                        record.get("message")
+                        or record.get("request")
+                        or ln.strip()
+                    )
+                    records.append(record)
+                elif records and "message" in records[-1]:
+                    # Continuation / stack-trace line — merge into previous entry
+                    continuation = ln.strip()
+                    records[-1]["message"] += " " + continuation
+                    records[-1]["content"] = (
+                        str(records[-1].get("content") or "") + " " + continuation
+                    ).strip()
+                else:
+                    records.append({"message": ln.strip(), "content": ln.strip()})
+            df = pd.DataFrame(records)
+            if "level" in df.columns:
+                df["level"] = df["level"].str.upper().fillna("INFO")
+            return df.fillna("")
+
+        # Fallback: one row per non-empty line
+        return pd.DataFrame(
+            [
+                {"line_no": i + 1, "line": ln, "content": ln}
+                for i, ln in enumerate(lines)
+            ]
+        )
+
     def _extract_legacy_binary_text(self, raw: bytes) -> str:
         patterns = [
             rb"(?:[\x20-\x7E]\x00){4,}",
@@ -1250,12 +1371,41 @@ class IngestionService:
             return row
 
         root = ET.fromstring(raw)
-        candidates = [
+        record_elements = self._find_xml_record_elements(root, strip_ns)
+        records = [flatten(element) for element in record_elements]
+        return pd.DataFrame(records)
+
+    def _find_xml_record_elements(self, root, strip_ns) -> List[Any]:
+        """
+        Return the XML elements that should become dataframe rows.
+
+        Many open-data XML exports wrap records as:
+        <response><row><row>record 1</row><row>record 2</row></row></response>.
+        Treating only root's direct children turns that into one extremely wide row.
+        Pick the largest repeated sibling group anywhere in the tree instead.
+        """
+        best_group = []
+
+        for parent in root.iter():
+            groups: Dict[str, List[Any]] = {}
+            for child in list(parent):
+                if len(child) > 0 or child.attrib or (child.text or "").strip():
+                    groups.setdefault(strip_ns(child.tag), []).append(child)
+
+            repeated = [group for group in groups.values() if len(group) > 1]
+            if repeated:
+                group = max(repeated, key=len)
+                if len(group) > len(best_group):
+                    best_group = group
+
+        if best_group:
+            return best_group
+
+        direct_children = [
             child for child in root
             if len(child) > 0 or child.attrib or (child.text or "").strip()
         ]
-        records = [flatten(child) for child in candidates] if candidates else [flatten(root)]
-        return pd.DataFrame(records)
+        return direct_children or [root]
 
     def _run_pipeline_sync(
         self,

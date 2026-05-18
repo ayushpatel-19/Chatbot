@@ -3,7 +3,7 @@ import { Send, Loader, Database, Star, StarOff, ChevronRight, X, Brain, Zap, Tar
 import toast from 'react-hot-toast'
 import api from '../services/api'
 import "../styles/ChatInterface.css";
-import ResultRenderer, { FeedbackBar } from "./ResultRenderer"
+import ResultRenderer, { FeedbackBar, ReportDownloadBar } from "./ResultRenderer"
 import axios from "axios"
 
 const SAVED_QUERIES_KEY = 'ai_engine_saved_queries'
@@ -13,6 +13,10 @@ const CHAT_SESSION_KEY = 'ai_engine_chat_session'
 const ACTIVE_MODEL_KEY  = 'ai_engine_active_model'
 const QUERY_MODE_KEY    = 'ai_engine_query_mode'
 const CHAT_SESSION_TTL_MS = 30 * 60 * 1000
+
+// ── Report intent detection — module-level constants ───────────────────────────
+const REPORT_INTENT_RE = /\b(generate|create|export|download|produce|give me|make)\b.{0,60}\b(pdf|excel|xlsx|report|pollbook)\b/i
+const EXCEL_RE  = /\b(excel|xlsx|spreadsheet)\b/i
 
 const WELCOME_MSG = {
   id: 'welcome',
@@ -269,6 +273,84 @@ function ChatInterface({ sources }) {
     toast.success('Started a new conversation')
   }, [])
 
+  const askOrDownloadReport = useCallback(async (queryText) => {
+    const q = (queryText || '').trim()
+    if (!REPORT_INTENT_RE.test(q)) return false  // not a report query
+
+    // Add user bubble
+    const activeSessionId = chatSessionId || _newChatSessionId()
+    const userMsg = {
+      id: Date.now(), role: 'user', content: q,
+      session_id: activeSessionId, tokenUsage: null, timestamp: new Date()
+    }
+    setMessages(prev => [...prev, userMsg])
+    setInput('')
+    setLoading(true)
+    addToHistory(q)
+
+    // Add a "generating report…" assistant bubble
+    const pendingId = Date.now() + 1
+    const pendingMsg = {
+      id: pendingId, role: 'assistant', type: 'narrative',
+      result: {
+        type: 'narrative',
+        response: `⏳ Generating your report — please wait…\n\nRunning the query and building the file.`
+      },
+      query: q, session_id: activeSessionId, confidence: 1, tokenUsage: null,
+      timestamp: new Date()
+    }
+    setMessages(prev => [...prev, pendingMsg])
+
+    try {
+      const fmt = EXCEL_RE.test(q) ? 'excel' : 'pdf'
+      const token = localStorage.getItem('token') || sessionStorage.getItem('token') || ''
+      const resp = await fetch('/api/query/report', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ fmt, query: q }),
+      })
+
+      if (!resp.ok) {
+        const errText = await resp.text()
+        throw new Error(errText || `HTTP ${resp.status}`)
+      }
+
+      const blob = await resp.blob()
+      const cd = resp.headers.get('content-disposition') || ''
+      const match = cd.match(/filename="?([^";\n]+)"?/)
+      const filename = match ? match[1] : `report_${Date.now()}.${fmt === 'pdf' ? 'pdf' : 'xlsx'}`
+      const records = Number(resp.headers.get('x-report-records') || 0)
+
+      // Trigger browser download
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url; a.download = filename; a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
+
+      // Replace pending bubble with success confirmation
+      setMessages(prev => prev.map(m => m.id === pendingId ? {
+        ...m,
+        result: {
+          type: 'narrative',
+          response: `✅ **Report downloaded!**\n\nFile: \`${filename}\`\nFormat: ${fmt.toUpperCase()}  ·  Records: ${records.toLocaleString()}\n\nCheck your browser downloads.`
+        }
+      } : m))
+      toast.success(`Report downloaded: ${filename}`)
+    } catch (e) {
+      setMessages(prev => prev.map(m => m.id === pendingId ? {
+        ...m, type: 'error',
+        result: { type: 'error', response: `Report generation failed: ${e.message}` }
+      } : m))
+      toast.error('Report generation failed')
+    } finally {
+      setLoading(false)
+    }
+    return true  // handled
+  }, [chatSessionId, addToHistory])
+
   const ask = useCallback(async (queryText) => {
     const q = (queryText || '').trim()
     if (!q || loading) return
@@ -277,6 +359,12 @@ function ChatInterface({ sources }) {
       setChatSessionId(activeSessionId)
     }
     _touchChatSession(activeSessionId)
+
+    // ── Intercept explicit report queries ────────────────────────────────────
+    if (REPORT_INTENT_RE.test(q)) {
+      const handled = await askOrDownloadReport(q)
+      if (handled) return
+    }
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort()
@@ -344,7 +432,7 @@ function ChatInterface({ sources }) {
       setLoading(false)
       abortControllerRef.current = null
     }
-  }, [chatSessionId, loading, queryHistory])
+  }, [chatSessionId, loading, queryHistory, askOrDownloadReport])
 
   const switchModel = async (modelName) => {
     if (modelName === activeModel || modelSwitching) return
@@ -800,6 +888,17 @@ function MessageBubble({ message, onRecordSelect, onSaveQuery, onRemoveSaved, is
             onFeedback={(data) =>
               onFeedback?.({ ...data, query: message.query, query_hash: message.query_hash })
             }
+          />
+        )}
+        {/* ── Report download bar — shown for any tabular result ── */}
+        {message.role === 'assistant' && [
+          'retrieval', 'table', 'ranked_list', 'disambiguation',
+          'multi_source', 'anomaly_result', 'score_result',
+        ].includes(message.type) && (
+          <ReportDownloadBar
+            result={message.result}
+            query={message.query}
+            title={message.query}
           />
         )}
         </div>

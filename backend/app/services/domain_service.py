@@ -101,11 +101,22 @@ class DomainService:
         """
         Synchronous version — uses statistical analysis only (no LLM).
         Call when async is not available.
+        Updates quality metrics while preserving LLM domain understanding if it already exists.
         """
         quality  = self._check_quality(df)
         self._build_schema_sample(df)
         domain   = self._statistical_domain_hint(df)
         warnings = self._build_warnings(quality)
+
+        existing_ctx = self._contexts.get(source_name)
+
+        if existing_ctx:
+            # Preserve LLM-generated fields if they exist, just update quality metrics
+            context = existing_ctx.copy()
+            context["quality"] = quality
+            context["warnings"] = warnings
+            self._contexts[source_name] = context
+            return context
 
         context = {
             "source_name":        source_name,

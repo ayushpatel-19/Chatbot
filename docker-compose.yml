@@ -3,7 +3,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --save 60 1 --loglevel warning --maxmemory 8gb --maxmemory-policy allkeys-lru
+    command: redis-server --save 60 1 --loglevel warning --maxmemory 512mb --maxmemory-policy allkeys-lru
     volumes:
       - redis_data:/data
     networks:
@@ -44,10 +44,11 @@ services:
     networks:
       - app_net
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 30
+      start_period: 5m
 
   mongodb:
     image: mongo:7
@@ -60,10 +61,11 @@ services:
     networks:
       - app_net
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--username", "ai_user", "--password", "strongpassword", "--authenticationDatabase", "admin", "--eval", "db.adminCommand('ping')"]
       interval: 30s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 2m
 
   ollama:
     image: ollama/ollama:latest
@@ -86,9 +88,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 40G
+          memory: 4G
         reservations:
-          memory: 22G
+          memory: 1G
 
   backend:
     build:
@@ -117,6 +119,7 @@ services:
       - "host.docker.internal:host-gateway"
     networks:
       - app_net
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-keep-alive", "300"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -141,10 +144,10 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      FRONTEND_CERT_IPS: 127.0.0.1,192.168.100.2
+      FRONTEND_CERT_IPS: 127.0.0.1
     ports:
-      - "0.0.0.0:80:80"
-      - "0.0.0.0:443:443"
+      - "0.0.0.0:18080:80"
+      - "0.0.0.0:10443:443"
     networks:
       - app_net
     depends_on:
@@ -158,6 +161,8 @@ services:
 
 
   tests:
+    profiles:
+      - test
     build:
       context: ./backend
       dockerfile: Dockerfile

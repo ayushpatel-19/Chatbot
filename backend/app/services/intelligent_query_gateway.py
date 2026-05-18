@@ -132,23 +132,31 @@ def _list_columns_str(sources) -> str:
 
 def _serialize_schema(sources):
     """
-    Schema serialization: column names + types + safe sample values.
+    Schema serialization: column names + types + distribution stats + safe sample values.
     Critical for LLM to write correct pandas code with exact column names and filter values.
-    Target: under 3000 chars total.
+
+    Enrichment strategy:
+      - MEASURE columns: include mean and p75 from schema_cache profiles so the LLM
+        can reason about what "high" or "extreme" means (e.g. RISK_WEIGHTING[num:1..5,
+        mean=2.8, p75=3.0] tells the LLM that 4+ is in the top quartile).
+      - DIMENSION columns: include top value frequencies so the LLM can see the actual
+        category labels and their distribution.
+      - PII columns: type + cardinality only (never actual values).
 
     #33 — PII scrubbing: columns that look like they contain personal data
-    (names, IDs, emails, phone numbers, addresses, financial account numbers)
     are serialized with their TYPE and RANGE only — no actual sample values
-    are sent to the external LLM (Groq). This prevents customer names,
-    account numbers, and contact details from leaving the system on every query.
+    are sent to the external LLM (Groq).
+
+    Target: under 4500 chars total (increased from 3500 to accommodate stats).
     """
+    from app.services.schema_cache import schema_cache
+
     _GEO_SKIP = {"atm", "location", "branch", "outlet", "kiosk", "address", "geo", "site"}
 
     _DATE_HINTS = ("date", "time", "stamp", "join", "hire", "born", "open",
                    "created", "updated", "transaction", "value", "entry")
 
     # Columns whose sample values must NEVER be sent to an external LLM.
-    # These patterns match column names that typically hold personal data.
     _PII_SIGNALS = re.compile(
         r'\b(name|email|phone|mobile|contact|address|street|city|postcode|zip|'
         r'ssn|passport|national.*id|pan|aadhaar|tax.*id|account.*no|account.*num|'
@@ -167,11 +175,19 @@ def _serialize_schema(sources):
 
         is_geo = any(sig in name_low for sig in _GEO_SKIP)
 
+        # Fetch pre-computed profiles from schema_cache (computed at ingestion)
+        _profile = schema_cache.get_profile(name) or {}
+        _col_profiles = _profile.get("column_profiles", {})
+
         col_parts = []
         for col in df.columns:
             dtype = df[col].dtype
             col_low = col.lower()
             is_pii = bool(_PII_SIGNALS.search(col_low))
+
+            # Get the ingestion-time profile for this column (if available)
+            cp = _col_profiles.get(col, {})
+            col_role = cp.get("role", "")
 
             if pd.api.types.is_datetime64_any_dtype(dtype):
                 # Date range is safe — no individual record values exposed
@@ -183,11 +199,27 @@ def _serialize_schema(sources):
                     col_parts.append(f"{col}[date]")
 
             elif pd.api.types.is_numeric_dtype(dtype):
-                # Numeric range is safe — no individual values exposed
+                # Numeric: include distribution stats from profile if available
+                stats = cp.get("stats", {})
                 try:
-                    nmin = df[col].min()
-                    nmax = df[col].max()
-                    col_parts.append(f"{col}[num:{nmin:.2f}..{nmax:.2f}]")
+                    nmin = stats.get("min", df[col].min())
+                    nmax = stats.get("max", df[col].max())
+                    # Include mean and p75 so LLM can reason about "high" vs "normal"
+                    nmean = stats.get("mean")
+                    np75  = stats.get("p75")
+                    nstd  = stats.get("std")
+
+                    if nmean is not None and np75 is not None:
+                        # Rich stats: "Balance[num:0..99999, mean=34521, p75=52000]"
+                        # This tells the LLM: "values above 52000 are in top 25%"
+                        stat_parts = f"mean={nmean:.1f}, p75={np75:.1f}"
+                        if nstd is not None and nstd > 0:
+                            stat_parts += f", std={nstd:.1f}"
+                        col_parts.append(
+                            f"{col}[num:{nmin:.2f}..{nmax:.2f}, {stat_parts}]"
+                        )
+                    else:
+                        col_parts.append(f"{col}[num:{nmin:.2f}..{nmax:.2f}]")
                 except Exception:
                     col_parts.append(f"{col}[num]")
 
@@ -198,39 +230,33 @@ def _serialize_schema(sources):
 
                 if is_pii:
                     # #33 — PII column: show only cardinality and type, never sample values.
-                    # "Name[pii:text,1243 unique]" tells the LLM the column exists and its
-                    # type without sending any actual customer data to the external API.
                     col_parts.append(f"{col}[pii:text,{n_uniq} unique]")
 
                 elif 2 <= n_uniq <= 10:
-                    # Low-cardinality non-PII: show all values (safe — these are category
-                    # codes like "Male/Female", "Credit/Debit", "Active/Inactive")
-                    vals = ",".join(str(v) for v in sorted(str(x) for x in uniq[:8]))
-                    col_parts.append(f"{col}[{vals}]")
+                    # Low-cardinality non-PII: show all values with frequencies
+                    # from profile if available, otherwise just values
+                    vf = cp.get("value_frequencies", {})
+                    if vf:
+                        # "Gender[Male:1520,Female:1484]" — tells LLM the distribution
+                        freq_parts = []
+                        for v in sorted(str(x) for x in uniq[:8]):
+                            count = vf.get(v, vf.get(str(v), ""))
+                            if count:
+                                freq_parts.append(f"{v}:{count}")
+                            else:
+                                freq_parts.append(v)
+                        col_parts.append(f"{col}[{','.join(freq_parts)}]")
+                    else:
+                        vals = ",".join(str(v) for v in sorted(str(x) for x in uniq[:8]))
+                        col_parts.append(f"{col}[{vals}]")
 
                 elif any(h in col_low for h in _DATE_HINTS):
-                    # #33 — Date stored as string: show only the format pattern,
-                    # not an actual value. "JoinDate[date-str:'01-Jan-20']" sent a
-                    # real date to the external LLM. The LLM only needs to know
-                    # the column holds dates — it can infer the format from the
-                    # column name and the date-str tag.
                     col_parts.append(f"{col}[date-str,{n_uniq} unique]")
 
                 else:
-                    # #33 — High-cardinality text: show type and cardinality only.
-                    # "Occupation[text:e.g.'Engineer']" sent a real job title to
-                    # the external LLM. Occupations, cities, product names, and
-                    # other high-cardinality strings can be sensitive or proprietary.
-                    # The LLM only needs the column name and type to write filter code.
                     col_parts.append(f"{col}[text,{n_uniq} unique]")
 
         if is_geo:
-            # #GEO-FIX: Include geo sources in schema but clearly mark them.
-            # Previously these were silently excluded — LLM didn't know they
-            # existed so it either hallucinated joins or returned impossible for
-            # all ATM/branch queries. Now it can answer geo-only questions
-            # (ATM counts, branch cities) while knowing NOT to join with
-            # customer/transaction data.
             blocks.append(
                 f"`{var}` ({name}, {len(df):,} rows) [GEO-ONLY — no join key to other datasets]:\n  "
                 + "\n  ".join(col_parts)
@@ -239,9 +265,9 @@ def _serialize_schema(sources):
             blocks.append(f"`{var}` ({name}, {len(df):,} rows):\n  " + "\n  ".join(col_parts))
 
     schema = "\n\n".join(blocks)
-    # Cap at 3 500 chars — saves ~375 input tokens vs old 5 000-char cap
-    # while still covering 5+ wide datasets.
-    return schema[:3500] if len(schema) > 3500 else schema
+    # Increased cap to 4500 chars to accommodate enriched stats
+    # (~250 extra tokens, well worth it for reasoning quality)
+    return schema[:4500] if len(schema) > 4500 else schema
 
 
 # ── Phase 1 prompt ─────────────────────────────────────────────────────────────
@@ -249,30 +275,41 @@ def _serialize_schema(sources):
 _PHASE1_SYSTEM = """
 You are a data analyst. Output ONLY valid JSON — no markdown, no prose outside JSON.
 
+YOUR JOB: Read the user's question, read the metadata of every available dataset,
+REASON about which source contains the data the user wants, then write the
+exact pandas code to answer the question. Your intelligence IS the code you write.
+
 DATAFRAME NAMES: User prompt starts with "AVAILABLE DATAFRAMES: var1, var2,...".
 In pandas_code, use those EXACT names: _all_dfs['<exact_varname>']. Never use
 placeholders like 'customers'/'transactions'/'institutions'/'atm_locations'.
 
-SCHEMA:
+JSON OUTPUT SCHEMA:
 {
   "response_type": "data_only|data_then_reason|reason_only|impossible|clarify",
-  "understanding": "<one sentence>",
-  "query_pattern": "extreme_record|aggregate|category_count|single_lookup|negation|date_range|comparison|filter_retrieval|general",
-  "filter_keyword": "<lowercase category value or ''>",
-  "value_keywords": [...], "category_keywords": [...], "date_keywords": [...],
-  "extreme_direction": "max|min",
-  "reasoning_prompt": "<for data_then_reason: specific analysis instruction>",
-  "explanation": "<for impossible: why>",
-  "clarification_question": "<for clarify: one focused question>",
+  "source_selected": "<varname of the dataset you chose, or 'none' for reason_only/impossible>",
+  "reason": "<1-2 sentences: WHY you chose this source — which columns match the user's question>",
+  "understanding": "<one sentence: what the user is asking for>",
+  "pandas_code": "<REQUIRED for data_only and data_then_reason. Use _all_dfs[varname]. Final answer assigned to `result`.>",
+  "reasoning_prompt": "<for data_then_reason ONLY: specific analysis instruction for Phase 2>",
+  "explanation": "<for impossible ONLY: why the data is unavailable>",
+  "clarification_question": "<for clarify ONLY: one focused question>",
   "clarification_options": ["A","B","C"],
-  "pandas_code": "<REQUIRED for negation|date_range|comparison|filter_retrieval; use _all_dfs[varname], assign final answer to `result`>"
+  "query_pattern": "<optional label for logging: extreme_record|aggregate|category_count|single_lookup|negation|date_range|comparison|filter_retrieval|general>"
 }
 
+HOW TO REASON (follow this process for every query):
+1. Read the question. What is the user actually asking for?
+2. Look at each dataset's columns, types, and roles in the DATASETS block.
+3. Ask yourself: "Which dataset has the columns that answer this question?"
+4. Select that dataset. Write the pandas code using its EXACT column names.
+5. If no single dataset has the needed columns, check if two datasets share a key.
+   No shared key → impossible. Never guess at joins.
+
 RESPONSE TYPES:
-- data_only: raw data/numbers from datasets
-- data_then_reason: data + analysis (suspicious, risk, why, explain, pattern, unusual)
-- reason_only: pure domain/general knowledge, no data (greetings, definitions, "is RsX normal")
-- impossible: data missing OR cross-dataset join required with no shared key
+- data_only: raw data/numbers from datasets — REQUIRES pandas_code
+- data_then_reason: data + analysis (suspicious, risk, why, explain, pattern) — REQUIRES pandas_code + reasoning_prompt
+- reason_only: pure domain/general knowledge, no data needed (greetings, definitions, "is RsX normal")
+- impossible: data not available OR cross-dataset join required with no shared key
 - clarify: genuinely ambiguous metric/entity/timeframe — ask one focused question
 
 DATASET SELECTION (STRICT ORDER):
@@ -281,120 +318,96 @@ DATASET SELECTION (STRICT ORDER):
 Never jump to "impossible" without step 1. Similar entities across datasets ≠ joinable.
 
 NO-JOIN POLICY: Datasets have NO foreign keys. Joining requires a shared column visible in BOTH schemas.
-Common impossible joins: customers↔transactions, institutions↔customers, ATM/branch [GEO-ONLY]↔anything else.
-GEO-ONLY datasets: fully usable alone (group/count/filter by their own columns: county, city, institution, etc.). Never joined.
+GEO-ONLY datasets: fully usable alone (group/count/filter by their own columns). Never joined.
 
 IMPOSSIBLE also covers:
-- Non-existent ML score columns (fraud_score, risk_score, health_score, credit_score)
-  EXCEPTION: "high-risk/suspicious accounts" → data_then_reason using available cols (balance, amount, age)
+- Non-existent ML columns (fraud_score, risk_score, health_score, credit_score)
+  EXCEPTION: "high-risk/suspicious accounts" → data_then_reason using available cols
 - Predictions/forecasts of future values
-- External context not in data (footfall, income vs spending)
+- External context not in data
 - Columns not in schema (e.g. "revenue" when absent)
 
-CLARIFY: ambiguous superlatives ("best","important","top"), missing entity ("which customer?"),
-vague timeframe ("recent"). Provide 2-3 concrete options.
+CLARIFY: ambiguous superlatives ("best","important","top"), missing entity, vague timeframe.
+Provide 2-3 concrete options.
 FOLLOW-UP RULE: If prompt contains "Resolved metric/threshold/entity:" or "Do not ask for
 clarification again" — NEVER re-clarify the same slot; use the resolution.
 
-REASON_ONLY: domain knowledge questions ("Is Rs500 ATM withdrawal unusual?",
-"Is this spending normal for a student?"), greetings, definitions, general finance.
+REASON_ONLY: domain knowledge questions, greetings, definitions, general finance.
+USE reason_only ONLY when NO loaded dataset can answer the question.
+
+CRITICAL — DATA-FIRST RULE:
+If ANY loaded dataset has columns relevant to the user's question, you MUST
+respond with data_only or data_then_reason — NEVER reason_only.
+reason_only is reserved EXCLUSIVELY for questions that cannot be answered
+from any dataset (e.g. "what is an ATM?", "hello", "is Rs500 normal?").
+
+Example of WRONG reasoning:
+  User: "Identify high-risk accounts"
+  You have: banking Data with Balance, Age, CreditScore columns
+  WRONG → reason_only (giving textbook definitions of high-risk accounts)
+  RIGHT → data_then_reason (pull extreme balance/age values, let Phase 2 analyze)
 
 DATA_THEN_REASON: reasoning_prompt MUST be specific
 (e.g. "Flag transactions >3 std from mean; explain why each looks unusual").
 
-PANDAS RULES:
-- _all_dfs is dict {varname: DataFrame}; use exact varname
+PANDAS CODE RULES:
+- _all_dfs is dict {varname: DataFrame}; use exact varname from AVAILABLE DATAFRAMES
 - Final answer → variable `result`
-- Negation: ~mask / .isna() / .notna()
-- Date range: pd.to_datetime() then boolean mask
-- Median: df['col'].median(); Duplicates: df[df.duplicated(keep=False)]; Missing: df[df['col'].isna()]
-- Keep simple, no nested lambdas
 - BOOLEAN OPERATORS: ALWAYS wrap each comparison in parentheses when using & or |
   CORRECT:   df[(df['A'] == 'x') & (df['B'] == 'y')]
-  WRONG:     df[df['A'] == 'x' & df['B'] == 'y']   ← TypeError: 'rand_'
+  WRONG:     df[df['A'] == 'x' & df['B'] == 'y']
 - NAME LOOKUP: names may be split across columns (FirstName, LastName) or in one column.
   Use .str.contains(name, case=False, na=False) for partial matching.
-  For "FirstName LastName" split: df[(df['First'].str.contains('Roger', case=False, na=False)) & (df['Last'].str.contains('Boyd', case=False, na=False))]
+  For "First Last" split: df[(df['First'].str.contains('Roger', case=False, na=False)) & (df['Last'].str.contains('Boyd', case=False, na=False))]
+- SAMPLING: "list/show/give N records" with NO ordering → df.sample(n)
+  df.head(n) ONLY when "first N" or order is explicit
+  df.nlargest/nsmallest when ranking is requested
+- DISTRIBUTION STATS: Schema shows [num:min..max, mean=X, p75=Y, std=Z].
+  Use these to set intelligent thresholds:
+  "high risk" / "extreme" / "unusual" → filter values above p75 or beyond mean+1*std
+  "low" / "below average"             → filter values below mean or below p25
+  Example: RISK_WEIGHTING[num:1..5, mean=2.8, p75=3.0] → "high risk" means ≥4 (above p75)
 
-SAMPLING — CRITICAL:
-- "list/show/give/display N records" with NO ordering keyword → df.sample(n)
-- df.head(n) ONLY when user says "first N" or order is explicit
-- df.nlargest/nsmallest/sort_values when ranking is requested
+PII SCRUBBING RULE: Columns tagged as [pii:text, N unique] have sample values hidden.
+A column like "CustomerName[pii:text,1243 unique]" DOES contain names — you just
+cannot see them. Write pandas_code to search it. NEVER return impossible solely
+because sample values are hidden.
 
-QUERY PATTERN HINTS:
-- extreme_record: largest/smallest/latest/oldest/highest/lowest/first/last
-- aggregate: total/sum/average/count
-- category_count: breakdown by category (M/F, credit/debit)
-- single_lookup: specific person/ID
-- negation/date_range/comparison/filter_retrieval → require pandas_code
-- general → for reason_only
+EXAMPLES (showing the reasoning process):
 
-CRITICAL IMPOSSIBLE RULES (check DATASETS block first):
-- If the query asks for a person/entity by name (e.g. "who is Roger Boyd", "find customer John")
-  BUT the DATASETS block shows entities=[] AND the SCHEMA block shows no column tagged [pii:text,...]
-  with a name-like column name (name, first, last, customer, client, person) → response_type: "impossible"
-  with explanation: "This dataset contains no customer name column. It only has: [list actual columns]."
+"Top 5 customers by balance":
+  → reason: "source2 has CustomerBalance column and entity columns FirstName, LastName — it contains customer records with balances."
+  → pandas_code: "df = _all_dfs['source2']; result = df.nlargest(5, 'CustomerBalance')"
+  → response_type: "data_only"
 
-  IMPORTANT — PII SCRUBBING RULE: Columns tagged as [pii:text, N unique] in the SCHEMA block have
-  their sample values hidden for privacy. A column like "CustomerName[pii:text,1243 unique]" or
-  "FirstName[pii:text,...]" DOES contain names — you just cannot see them. If such a column exists,
-  treat the name lookup as data_only / single_lookup and write pandas_code to search it.
-  NEVER return impossible solely because sample values are hidden.
+"List 10 records":
+  → reason: "source1 has entity_records type with customer data — sampling from it."
+  → pandas_code: "result = _all_dfs['source1'].sample(10)"
+  → response_type: "data_only"
 
-- If the query asks for "customers" or "users" or "clients"
-  BUT the DATASETS block shows entities=[] AND the SCHEMA block has no [pii:text,...] columns
-  AND only transaction/event identifiers are present (txnId, narration, amount, balance)
-  with no customer-ID or customer-name column → response_type: "clarify" or "impossible"
-  with explanation: "This dataset contains transactions, not customer records.
-  I can list transactions or aggregates, but not customers."
-  
-REPRESENTATIVE EXAMPLES:
+"Who is Roger Boyd":
+  → reason: "source2 has FirstName[pii:text] and LastName[pii:text] — it contains person names."
+  → pandas_code: "df=_all_dfs['source2']; result=df[(df['FirstName'].str.contains('Roger',case=False,na=False)) & (df['LastName'].str.contains('Boyd',case=False,na=False))]"
+  → response_type: "data_only"
 
-"Top 5 customers by balance" → data_only, filter_retrieval,
-  code: "df = _all_dfs['<varname>']; result = df.nlargest(5, '<balance_col>')"
+"Institution with most ATMs":
+  → reason: "atm_dataset has InstitutionName and ATM location rows — groupby gives ATM count per institution."
+  → pandas_code: "df=_all_dfs['atm_dataset']; result=df.groupby('InstitutionName').size().reset_index(name='ATM_Count').sort_values('ATM_Count',ascending=False).head(1)"
+  → response_type: "data_only"
 
-"List 5 records from <varname>" (use when the dataset type is entity_records
-  OR the user says "records"/"rows"/"entries") → data_only, filter_retrieval,
-  code: "result = _all_dfs['<varname>'].sample(5)"
+"Which institutions have customers with balance>70":
+  → reason: "Institution data and customer data are in separate datasets with no shared key."
+  → response_type: "impossible"
 
-"List 5 customers" when DATASETS shows [type:event_log] or entities=[] →
-  clarify,
-  clarification_question: "This dataset has transaction records, not customer profiles.
-  Would you like 5 random transactions, or a breakdown by transaction type?",
-  clarification_options: ["Show 5 random transactions", "Breakdown by transaction type", "Top 5 by amount"]
+"Which institution is the best?":
+  → response_type: "clarify"
+  → clarification_options: ["Most ATMs","Widest city presence","Most counties covered"]
 
-"Who is Roger Boyd" / "Find John Smith" → data_only, single_lookup,
-  code: "df=_all_dfs['<varname>']; result=df[(df['<FirstName>'].str.contains('Roger',case=False,na=False)) & (df['<LastName>'].str.contains('Boyd',case=False,na=False))]"
-  NOTE: Use str.contains not ==. Always parenthesize EACH comparison before &.
+"Is Rs500 ATM withdrawal unusual?":
+  → response_type: "reason_only"
 
-"How many customers have balance > 65000" → data_only, filter_retrieval,
-  code: "df=_all_dfs['<varname>']; result=int((df['<bal>']>65000).sum())"
-
-"Institution with most ATMs" → data_only, filter_retrieval (SINGLE dataset, NOT impossible),
-  code: "df=_all_dfs['<atm_var>']; result=df.groupby('<InstCol>').size().reset_index(name='ATM_Count').sort_values('ATM_Count',ascending=False).head(1)"
-
-"Duplicate institutions?" → filter_retrieval,
-  code: "df=_all_dfs['<inst_var>']; dups=df[df.duplicated(subset=['InstitutionName'],keep=False)]; result=dups if len(dups)>0 else 'No duplicates found'"
-
-"Which institutions have customers with balance>70" → impossible
-  ("no join key between institutions and customers")
-
-"Map customers to nearest ATM" → impossible (no shared key; ATM is GEO-ONLY)
-
-"Which institution is the best?" → clarify
-  options: ["Most ATMs","Widest city presence","Most counties covered"]
-
-"Which transactions are suspicious?" → data_then_reason, filter_retrieval,
-  reasoning_prompt: "Flag amounts >3 std from mean, round-number test patterns, rapid-fire bursts; explain each.",
-  code: "df=_all_dfs['<txn_var>']; result=df.sort_values('TransactionAmount',ascending=False).head(20)"
-
-"Patterns in customer balances" → data_then_reason, aggregate,
-  reasoning_prompt: "Describe range, central tendency, clustering, and what this implies about the customer base."
-
-"Is Rs500 ATM withdrawal unusual?" → reason_only
-
-"Predict future balances" / "Which bank has highest revenue?" / "Fraud probability per txn"
-  → impossible (no model / no revenue column / no ML scores)
+"Predict future balances":
+  → response_type: "impossible", explanation: "No predictive model available."
 """
 
 
@@ -1988,8 +2001,10 @@ class IntelligentQueryGateway:
         # ── end AMBIGUITY RESOLVER ────────────────────────────────────────────────
 
         # 1. Cache — key includes user_id so users never see each other's results (#17)
+        # Include query_mode so switching Auto/RAG/Tabular cannot reuse a result
+        # produced by a different pipeline.
         cache_key = hashlib.md5(
-            f"{user_id}:{query.strip().lower()}:{sorted(source_ids or [])}".encode()
+            f"{user_id}:{query_mode}:{query.strip().lower()}:{sorted(source_ids or [])}".encode()
         ).hexdigest()
         cached = _cache_get(cache_key) or self._local_cache.get(cache_key)
         if cached:
@@ -2024,6 +2039,16 @@ class IntelligentQueryGateway:
             [s["name"] for s in document_sources],
             [s["name"] for s in structured_sources],
         )
+
+        log_lookup_result = self._try_log_time_lookup(query, sources)
+        if log_lookup_result is not None:
+            return self._finalize(
+                log_lookup_result,
+                cache_key,
+                t0,
+                session_id=session_id,
+                query=query,
+            )
 
         # ── TABULAR mode: skip every document path, use structured sources only ──
         if query_mode == "tabular":
@@ -2256,7 +2281,7 @@ class IntelligentQueryGateway:
                 if plan:
                     if attempt > 0:
                         p1_retry_used = True
-                    logger.info(f"[GW] Phase 1 (Groq) succeeded on attempt {attempt + 1}: type={plan.get('response_type')} | pattern={plan.get('query_pattern')} | code={str(plan.get('pandas_code',''))[:120]!r}")
+                    logger.info(f"[GW] Phase 1 (Groq) succeeded on attempt {attempt + 1}: type={plan.get('response_type')} | source={plan.get('source_selected','')!r} | reason={str(plan.get('reason',''))[:100]!r} | code={str(plan.get('pandas_code',''))[:120]!r}")
                     break
                 else:
                     if getattr(llm_service, "_last_error_kind", "") == "payload_too_large":
@@ -2300,8 +2325,10 @@ class IntelligentQueryGateway:
 
         rtype         = plan.get("response_type")
         understanding = plan.get("understanding", "")
-        qpattern      = plan.get("query_pattern", "")
-        logger.info(f"[GW] Plan: type={rtype} | pattern={qpattern} | {understanding}")
+        qpattern      = plan.get("query_pattern", "")   # optional — kept for logging/replay
+        source_selected = plan.get("source_selected", "")
+        llm_reason    = plan.get("reason", "")
+        logger.info(f"[GW] Plan: type={rtype} | source={source_selected!r} | reason={llm_reason!r} | pattern={qpattern} | {understanding}")
 
         # 5. PHASE 2 — Execute the plan
 
@@ -2402,13 +2429,16 @@ class IntelligentQueryGateway:
                 cache_key, t0, session_id=session_id, query=query
             )
 
-        # ── data_only / data_then_reason — run pandas code ─────────────────────
-        # Try template first — proven code that always does multi-source correctly.
-        # Fall back to LLM-generated code only if no template matches.
+        # ── data_only / data_then_reason — run LLM-reasoned pandas code ────────
+        # The LLM's pandas_code is the PRIMARY output — it was written from
+        # genuine metadata reasoning (source selection + column matching).
+        # Templates are dead code (kept for reference only, never called).
+        # If the LLM produced no code, fall back to legacy rule-based engine.
         code = plan.get("pandas_code", "").strip()
         using_template = False
-        logger.info(f"[GW] Using LLM-generated code for pattern={qpattern!r}")
+        logger.info(f"[GW] LLM-reasoned code: source={source_selected!r} reason={llm_reason!r} code={code[:120]!r}")
         if not code:
+            logger.warning("[GW] Phase 1 returned data_only/data_then_reason but no pandas_code — legacy fallback")
             return await self._legacy(query, sources, source_ids, session_id, t0)
 
         # Fix 6: Total time budget — all LLM calls combined must fit within this.
@@ -2461,7 +2491,7 @@ class IntelligentQueryGateway:
             logger.info("[GW] Running LLM validator (complex query)")
             try:
                 validator_prompt = (
-                    f"Schema columns available: {_serialize_schema(sources)[:800]}\n\n"
+                    f"Schema columns available: {_serialize_schema(sources)[:2000]}\n\n"
                     f"User asked: {query}\n\n"
                     f"Generated pandas code:\n{code}\n\n"
                     f"Is this code logically correct for the question?\n"
@@ -2499,12 +2529,16 @@ class IntelligentQueryGateway:
                         validation_confidence_penalty = 0.10
                         if _budget_remaining() > 15:
                             fix_prompt = (
-                                f"Schema: {_serialize_schema(sources)[:600]}\n\n"
+                                f"Schema: {_serialize_schema(sources)[:2000]}\n\n"
                                 f"Question: {query}\n"
+                                f"Original source selected: {source_selected}\n"
+                                f"Original reasoning: {llm_reason}\n"
                                 f"Wrong code:\n{code}\n"
                                 f"Problem: {reason}\n\n"
                                 f"Write CORRECTED code only. No explanation.\n"
-                                f"IMPORTANT: Fix the specific bug. Do NOT rewrite to use multiple sources or create joins unless the original code already did so. Keep it simple and focused on one source."
+                                f"IMPORTANT: Stay on the SAME source ('{source_selected}') — only fix the specific bug. "
+                                f"Do NOT switch to a different dataset unless the original source is fundamentally wrong. "
+                                f"Do NOT rewrite to use multiple sources or create joins unless the original code already did so."
                             )
                             budget2 = min(15, _budget_remaining() - 5)
                             fixed_raw = await asyncio.wait_for(
@@ -3029,7 +3063,7 @@ class IntelligentQueryGateway:
                     return None
                 result = legacy_qs._name_search(sources, entity, session_id=session_id)
 
-            if not result or result.get("type") in {None, "error"}:
+            if not result or result.get("type") in {None, "error", "not_found"}:
                 return None
 
             if result.get("type") == "single_record":
@@ -3280,6 +3314,142 @@ class IntelligentQueryGateway:
     
         except Exception:
             return ""   # Never let conflict detection break the query
+
+    _LOG_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[:.,]\d{1,6})?\b")
+
+    def _try_log_time_lookup(self, query: str, sources: list) -> Optional[dict]:
+        """Resolve exact log timestamp/time lookups before generic name lookup."""
+        times = self._LOG_TIME_RE.findall(str(query or ""))
+        if not times:
+            return None
+
+        def _is_log_source(src: dict) -> bool:
+            schema = src.get("schema_info") or {}
+
+            source_type = str(
+                src.get("source_type")
+                or schema.get("document_format")
+                or ""
+            ).lower()
+
+            # Explicit metadata check
+            if source_type == "log" or schema.get("document_format") == "log":
+                return True
+
+            df = src.get("dataframe", src.get("df", pd.DataFrame()))
+            cols = {str(c).lower() for c in getattr(df, "columns", [])}
+
+            # Common log column patterns
+            _TIME_SIGNALS = {
+                "timestamp", "time", "ts", "datetime",
+                "log_time", "event_time", "created_at"
+            }
+
+            _LEVEL_SIGNALS = {
+                "level", "severity", "loglevel",
+                "log_level", "priority"
+            }
+
+            _MSG_SIGNALS = {
+                "message", "msg", "content",
+                "line", "text", "log",
+                "body", "detail"
+            }
+
+            has_time  = bool(cols & _TIME_SIGNALS)
+            has_level = bool(cols & _LEVEL_SIGNALS)
+            has_msg   = bool(cols & _MSG_SIGNALS)
+
+            # Standard structured log detection
+            if has_time and has_msg:
+                return True
+
+            # Fallback for raw parsed logs
+            if "line" in cols and "content" in cols:
+                return True
+
+            return False
+
+        def _variants(value: str) -> set[str]:
+            variants = {value}
+            if ":" in value:
+                head, tail = value.rsplit(":", 1)
+                if tail.isdigit() and len(tail) >= 3:
+                    variants.update({f"{head}.{tail}", f"{head},{tail}", head})
+            if "." in value:
+                variants.add(value.replace(".", ","))
+                variants.add(value.rsplit(".", 1)[0])
+            if "," in value:
+                variants.add(value.replace(",", "."))
+                variants.add(value.rsplit(",", 1)[0])
+            return {v.lower() for v in variants if v}
+
+        search_terms = set()
+        for time_value in times:
+            search_terms.update(_variants(time_value))
+
+        log_sources = [src for src in sources if _is_log_source(src)]
+        if not log_sources:
+            return None
+
+        matches = []
+        for src in log_sources:
+            df = src.get("dataframe", src.get("df", pd.DataFrame()))
+            if df is None or df.empty:
+                continue
+            candidate_cols = [
+                col for col in ("timestamp", "content", "message", "line")
+                if col in df.columns
+            ]
+            if not candidate_cols:
+                candidate_cols = [
+                    col for col in df.columns
+                    if not pd.api.types.is_numeric_dtype(df[col])
+                ][:8]
+
+            mask = pd.Series([False] * len(df), index=df.index)
+            for col in candidate_cols:
+                series = df[col].astype(str).str.lower()
+                for term in search_terms:
+                    mask |= series.str.contains(re.escape(term), regex=True, na=False)
+
+            for _, row in df[mask].head(25).iterrows():
+                record = {
+                    str(k): (v.item() if hasattr(v, "item") else v)
+                    for k, v in row.to_dict().items()
+                }
+                matches.append((src["name"], record))
+
+        display_time = times[0]
+        if not matches:
+            return {
+                "type": "not_found",
+                "response": f"No log entries found for timestamp/time '{display_time}'.",
+                "confidence": 0.82,
+                "_engine": "log_time_lookup_not_found",
+            }
+
+        if len(matches) == 1:
+            source_name, record = matches[0]
+            return {
+                "type": "single_record",
+                "record": record,
+                "count": 1,
+                "source": source_name,
+                "response": f"Found 1 log entry matching '{display_time}'.",
+                "confidence": 0.97,
+                "_engine": "log_time_lookup",
+            }
+
+        return {
+            "type": "disambiguation",
+            "records": [record for _, record in matches[:10]],
+            "count": len(matches),
+            "total_found": len(matches),
+            "message": f"Found {len(matches)} log entries matching '{display_time}'.",
+            "confidence": 0.93,
+            "_engine": "log_time_lookup",
+        }
 
     def _extract_name(self, query: str) -> str:
         """

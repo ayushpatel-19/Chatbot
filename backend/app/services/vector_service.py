@@ -50,7 +50,7 @@ class VectorService:
             embeddings = self.embedding_model.encode(
                 documents,
                 show_progress_bar=False,
-                batch_size=512,       # was 64 → 8x larger batches, much faster ingestion
+                batch_size=512,      
             ).tolist()
 
             # Add to collection means Insert into ChromaDB:
