@@ -3679,6 +3679,10 @@ class IntelligentQueryGateway:
         they repeat every section title. Those pages are useful for navigation
         but poor answer context, so rank substantive section pages higher unless
         the user explicitly asks for a list of figures/tables.
+
+        For conceptual queries ("explain X", "what is X"), passages returned by
+        semantic search are already topically relevant — give them a baseline score
+        of 1.0 so they always pass the > 0 filter even with zero keyword overlap.
         """
         if not text:
             return 0.0
@@ -3722,6 +3726,19 @@ class IntelligentQueryGateway:
         id_like_query = any(k in q_keywords for k in ("id", "number", "roll", "enrollment", "registration", "code"))
         if id_like_query and re.search(r"\b\d{5,}\b", text):
             score += 5.0
+
+        # Baseline for conceptual/explanatory queries: passages surfaced by semantic
+        # search are already topically relevant. Give them score=1.0 minimum so
+        # they pass the >0 filter even with zero lexical overlap (e.g. synonym-heavy
+        # topics like "Quantitative Credit Control" = "monetary policy tools").
+        _EXPLAIN_SIGNALS = re.compile(
+            r'\b(explain|describe|what is|what are|define|definition|meaning|'  
+            r'overview|introduction|concept|types of|methods of|kinds of|'     
+            r'about|tell me)\b',
+            re.IGNORECASE,
+        )
+        if score == 0.0 and _EXPLAIN_SIGNALS.search(query) and len(text.split()) > 30:
+            score = 1.0  # pass-through for semantically retrieved passages
 
         return score
 
@@ -3859,31 +3876,67 @@ class IntelligentQueryGateway:
         ]
         context = "\n\n".join(passages)
 
-        # ── 3. LLM extracts the precise answer from passages ──────────────────
-        # Keep prompt short: question + passages only. No schema bloat.
-        prompt = (
-            f"Use ONLY the text passages below to answer the question.\n"
-            f"If the answer appears as a number or code next to a label, quote it exactly.\n"
-            f"If the answer is NOT in the passages, say: \"Not found in the provided pages.\"\n\n"
-            f"Question: {query}\n\n"
-            f"Passages:\n{context[:5000]}\n\n"
-            f"Answer (be brief and direct):"
+        # ── 3. LLM synthesizes / extracts the answer from passages ───────────
+        # Switch between two modes based on query intent:
+        #   EXPLAIN mode  — "explain X", "what is X", "describe X"  → synthesize, use markdown
+        #   EXTRACT mode  — "who", "when", "what is the number/code" → quote exact value
+        _EXPLAIN_RE = re.compile(
+            r'\b(explain|describe|what is|what are|define|definition|meaning|'
+            r'overview|tell me about|how does|how do|types of|methods of|'
+            r'advantages|disadvantages|compare|difference|significance)\b',
+            re.IGNORECASE,
         )
+        is_explain_query = bool(_EXPLAIN_RE.search(query))
+
+        if is_explain_query:
+            prompt = (
+                f"Using the text passages below from the document, write a clear, "
+                f"well-structured explanation that answers the question.\n"
+                f"Format your answer with:\n"
+                f"- A short introductory sentence\n"
+                f"- Key points as bullet points or numbered list\n"
+                f"- A brief conclusion if relevant\n"
+                f"If the passages do not contain enough information, say so clearly "
+                f"and summarize what IS available.\n\n"
+                f"Question: {query}\n\n"
+                f"Passages from document '{source_name}':\n{context[:8000]}\n\n"
+                f"Answer:"
+            )
+            rag_system = (
+                "You are a knowledgeable assistant explaining content from a document. "
+                "Synthesize the provided passages into a clear, structured explanation. "
+                "Use markdown formatting (bold headings, bullet points). "
+                "Do not add information not present in the passages, but you may "
+                "rephrase and organize the content for clarity."
+            )
+            max_tok = 600
+        else:
+            prompt = (
+                f"Use ONLY the text passages below to answer the question.\n"
+                f"If the answer appears as a number or code next to a label, quote it exactly.\n"
+                f"If the answer is NOT in the passages, say: \"Not found in the provided pages.\"\n\n"
+                f"Question: {query}\n\n"
+                f"Passages:\n{context[:8000]}\n\n"
+                f"Answer (be brief and direct):"
+            )
+            rag_system = (
+                "You are a precise document QA assistant. "
+                "Extract the exact answer from the passages. "
+                "Do not add information not present in the passages."
+            )
+            max_tok = 300
+
         llm_answer = None
         try:
             llm_answer = await asyncio.wait_for(
                 llm_service.generate(
                     prompt=prompt,
-                    system_prompt=(
-                        "You are a precise document QA assistant. "
-                        "Extract the exact answer from the passages. "
-                        "Do not add information not present in the passages."
-                    ),
-                    max_tokens=220,   # Short answers only — enrollment number, name, date etc.
-                    timeout=15,
-                    ctx=4096,
+                    system_prompt=rag_system,
+                    max_tokens=max_tok,
+                    timeout=30,
+                    ctx=8192,
                 ),
-                timeout=20,
+                timeout=35,
             )
         except Exception as _le:
             logger.warning(f"[GW-DOC] LLM extraction failed: {_le}")
@@ -3894,7 +3947,7 @@ class IntelligentQueryGateway:
         else:
             # LLM unavailable — format passages clearly so user can read the answer
             lines = [f"📄 **Relevant passages from {source_name}:**\n"]
-            for p in passages[:3]:
+            for p in passages[:4]:
                 lines.append(f"> {p}\n")
             lines.append(
                 "\n*The AI model could not summarize — "
