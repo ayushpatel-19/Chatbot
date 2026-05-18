@@ -1,0 +1,7 @@
+{
+  "tokens": 964,
+  "chars": 6743,
+  "has_examples": true,
+  "updated_manually": true,
+  "note": "This baseline is updated manually after a deliberate, reviewed prompt shrink. The CI job reads this file and fails if _PHASE1_SYSTEM exceeds this token count."
+}

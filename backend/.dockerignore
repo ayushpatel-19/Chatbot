@@ -1,0 +1,52 @@
+# .dockerignore
+# Excludes files that should not be baked into Docker images.
+
+# ── Python artefacts ─────────────────────────────────────────────────────────
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info
+dist/
+build/
+.eggs/
+
+# ── Environment & secrets ─────────────────────────────────────────────────────
+.env
+.venv
+venv/
+env/
+
+# ── Version control ───────────────────────────────────────────────────────────
+.git
+.gitignore
+.gitattributes
+
+# ── Docs ─────────────────────────────────────────────────────────────────────
+*.md
+docs/
+
+# ── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Runtime data (mounted as volumes in production) ───────────────────────────
+chroma_db/
+uploads/
+ai_engine.db
+
+# ── Test & CI artefacts ───────────────────────────────────────────────────────
+.pytest_cache
+.mypy_cache
+htmlcov/
+.coverage
+tests/
+
+# ── BACKUP FOLDER — CRITICAL ─────────────────────────────────────────────────
+# Old service snapshots committed to the repo for reference during development.
+# They must NEVER be baked into a Docker image:
+#   - Bloats image by ~1.5 MB of redundant code
+#   - Old files may contain deprecated credentials or config
+#   - Confuses anyone debugging a running container
+backup/

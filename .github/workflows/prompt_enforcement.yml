@@ -1,0 +1,36 @@
+name: Prompt Size Enforcement
+
+on:
+  pull_request:
+    paths:
+      - "backend/app/services/intelligent_query_gateway.py"
+      - "backend/app/services/example_store.py"
+      - "ci/prompt_baseline.json"
+  push:
+    branches: [main, master]
+    paths:
+      - "backend/app/services/intelligent_query_gateway.py"
+
+jobs:
+  check-prompt-size:
+    name: "Step 5: Prompt Budget Enforcement"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install tiktoken --quiet
+
+      - name: Check _PHASE1_SYSTEM token budget and example hygiene
+        run: python ci/check_prompt_size.py
+
+      - name: Report current prompt stats (always)
+        if: always()
+        run: python ci/check_prompt_size.py --report

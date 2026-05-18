@@ -1,0 +1,15 @@
+{
+  "name": "universal_ai",
+  "version": "1.0.0",
+  "description": "A **100% local, LLM-powered data intelligence system** that can: - Accept ANY data format (CSV, Excel, PDF, JSON, Word, etc.) - Automatically understand data structure using AI - Answer natural language questions - Calculate advanced analytics automatically - Monitor data changes in real-time - Generate proactive alerts - Retrieve specific records by name, ID, location, etc.",
+  "main": "create_solution_doc.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "docx": "^9.5.1"
+  }
+}

@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: sqlite:///./test.db
+      REDIS_URL: redis://localhost:6379
+      OLLAMA_HOST: http://localhost:11434
+      OLLAMA_MODEL: qwen2.5:7b
+      SECRET_KEY: ci-test-secret-key-never-use-in-production
+      DEBUG: "True"
+      LLM_TIMEOUT: "10"
+      LLM_CODE_TIMEOUT: "10"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        working-directory: backend
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx
+
+      - name: Run pytest
+        working-directory: backend
+        run: python -m pytest ../tests/ -v --tb=short --asyncio-mode=auto -x
+
+      - name: Phase-1 regression check (replay harness)
+        working-directory: backend
+        # Fails with exit code 1 if any previously-correct query changes
+        # response_type, query_pattern, or has_pandas_code.
+        # Golden files are committed under tests/golden_phase1/.
+        # Run `python tests/replay_harness.py capture` locally to update them
+        # after an intentional prompt change.
+        run: |
+          if [ -d "../tests/golden_phase1" ] && [ "$(ls -A ../tests/golden_phase1 2>/dev/null)" ]; then
+            python ../tests/replay_harness.py replay --ci
+          else
+            echo "No golden files found — skipping replay. Run 'python tests/replay_harness.py capture' to create them."
+          fi
+
+  build:
+    name: Docker build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build backend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          tags: ai-engine-backend:ci
+
+      - name: Build frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: ai-engine-frontend:ci
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install ruff
+      - run: ruff check backend/app/ --output-format=github --select=E,W,F
+
+  backup-guard:
+    name: Backup directory guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # need full history to detect changes
+
+      - name: Fail if backup/ files were modified
+        run: |
+          # Block any PR/push that touches backup/ (except README.md)
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref || 'main' }}...HEAD -- backup/                     | grep -v '^backup/README\.md$' || true)
+          if [ -n "$CHANGED" ]; then
+            echo "❌ backup/ files must not be edited — use git history instead."
+            echo "   Changed files:"
+            echo "$CHANGED" | sed 's/^/     /'
+            echo ""
+            echo "   See backup/README.md for guidance."
+            exit 1
+          fi
+          echo "✅ No backup/ files modified."

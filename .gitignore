@@ -1,0 +1,46 @@
+# Secrets
+.env
+.env.local
+.env.production
+*.env
+
+# Databases
+*.db
+*.sqlite3
+*.sqlite
+ai_engine.db
+continuous_learner.db
+test.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# Node
+node_modules/
+dist/
+*.log
+
+# Runtime data (not source code)
+chroma_db/
+uploads/
+*.chroma
+
+# Backup folder (all history belongs in git)
+backup/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+docker-compose.override.yml

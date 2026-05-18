@@ -1,0 +1,8 @@
+line-length = 120
+
+[lint]
+select = ["E", "W", "F"]
+ignore = [
+    "E501",   # line too long - handled by line-length setting
+    "E402",   # module import not at top - intentional in vector_service.py
+]
